@@ -1,0 +1,32 @@
+.DS_Store
+SIMSONNManager-2.2.0.exe
+
+# Wails / build output
+.task
+.wails
+bin
+frontend/dist/*
+!frontend/dist/.gitkeep
+frontend/node_modules
+
+# local captures and diagnostics
+captures/
+diag/
+logs/
+*.zip
+
+# local tooling
+*.log
+
+# local binaries
+/pedalctl
+/simsonn-pedal-box
+
+# generated Windows resource
+*.syso
+
+# downloaded NSIS bootstrapper
+build/windows/nsis/MicrosoftEdgeWebview2Setup.exe
+
+# diagnostic captures
+sniff*.txt

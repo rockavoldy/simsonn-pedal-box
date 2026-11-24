@@ -1,0 +1,17 @@
+{
+	"fixed": {
+		"file_version": "0.1.9",
+		"product_version": "0.1.9"
+	},
+	"info": {
+		"0409": {
+			"FileVersion": "0.1.9",
+			"ProductVersion": "0.1.9",
+			"CompanyName": "SIMSONN Pedal Box",
+			"FileDescription": "Calibration, deadzone and response-curve editor for the SIMSONN Plus X",
+			"LegalCopyright": "(c) 2026, SIMSONN Pedal Box",
+			"ProductName": "SIMSONN Pedal Box",
+			"Comments": "Unofficial community tool. Use at your own risk."
+		}
+	}
+}

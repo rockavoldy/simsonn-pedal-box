@@ -1,0 +1,97 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows-installer:
+    name: Build and publish Windows installer
+    runs-on: ubuntu-latest
+    if: startsWith(github.event.release.tag_name || github.ref_name, 'v')
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install cross-build and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 nsis
+
+      - name: Install Wails 3
+        run: |
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.release.tag_name || github.ref_name }}"
+          APP_VERSION="${TAG#v}"
+          FILE_VERSION="${APP_VERSION%%-*}"
+          if [[ ! "$FILE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag '$TAG' must look like v1.2.3 or v1.2.3-beta.1"
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "app=$APP_VERSION"
+            echo "file=$FILE_VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build Windows installer
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app }}
+          FILE_VERSION: ${{ steps.version.outputs.file }}
+        run: ./scripts/build-windows-installer.sh
+
+      - name: Prepare release asset
+        id: asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="SIMSONN-Pedal-Box-${{ steps.version.outputs.app }}-windows-amd64-setup.exe"
+          cp bin/pedalbox-amd64-installer.exe "bin/${NAME}"
+          (
+            cd bin
+            sha256sum "${NAME}" > "${NAME}.sha256"
+          )
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: SIMSONN Pedal Box ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ contains(steps.version.outputs.app, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            bin/${{ steps.asset.outputs.name }}
+            bin/${{ steps.asset.outputs.name }}.sha256

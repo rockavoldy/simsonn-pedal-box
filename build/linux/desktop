@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=SIMSONN Pedal Box
+Comment=Calibration, deadzone and response-curve editor for the SIMSONN Plus X
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/pedalbox %u
+Terminal=false
+Type=Application
+Icon=pedalbox
+Categories=Utility;
+StartupWMClass=pedalbox
+
+ 
