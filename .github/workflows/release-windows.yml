@@ -43,6 +43,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends mingw-w64 nsis
 
       - name: Install Wails 3
+        env:
+          # The CLI's Linux doctor code links GTK4/WebKit when cgo is enabled.
+          # Windows cross-builds only need its resource generators, so keep the
+          # tool itself pure Go and avoid installing native GUI dev packages.
+          CGO_ENABLED: "0"
         run: |
           go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"

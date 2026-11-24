@@ -8,6 +8,9 @@
 #   - Everything from scripts/build-windows-amd64.sh
 #   - NSIS (macOS: brew install makensis; Debian/Ubuntu: apt install nsis)
 #
+# The Wails CLI must be installed with CGO disabled (see build-windows-amd64.sh)
+# so a Linux runner does not require GTK4/WebKit development packages.
+#
 # Environment:
 #   INSTALL_SCOPE=machine|user   Install for all users (UAC) or just the
 #                                current user (default: machine).

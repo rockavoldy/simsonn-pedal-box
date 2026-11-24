@@ -42,7 +42,9 @@ It also has a debugging path that matters more than the UI: full config backups,
 - Node **20+** (Wails frontend build)
 - Wails v3 CLI:
   ```sh
-  go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+  # CGO off: the CLI's Linux cgo path needs GTK4/WebKit dev headers, which the
+  # Windows cross-build does not use.
+  CGO_ENABLED=0 go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
   ```
 - CGO toolchain because `go-hid` builds hidapi:
   - **macOS:** Xcode Command Line Tools (`xcode-select --install`)

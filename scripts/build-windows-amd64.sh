@@ -3,7 +3,7 @@
 #
 # Requirements:
 #   - Go 1.26+
-#   - Wails v3 CLI: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+#   - Wails v3 CLI: CGO_ENABLED=0 go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
 #   - Node 20+
 #   - mingw-w64 (macOS: brew install mingw-w64; Debian/Ubuntu: apt install mingw-w64)
 #
