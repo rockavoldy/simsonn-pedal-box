@@ -14,6 +14,8 @@
 # Environment:
 #   INSTALL_SCOPE=machine|user   Install for all users (UAC) or just the
 #                                current user (default: machine).
+#   DEBUG_BUILD=0|1              1 keeps the Debug tools in the app (default:
+#                                0, a release build without debug tools).
 #
 # Output: bin/pedalbox-amd64-installer.exe
 set -euo pipefail

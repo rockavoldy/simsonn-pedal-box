@@ -22,6 +22,12 @@ The GUI equivalent is **Debug → Export diagnostic ZIP**. It writes to `~/Downl
 
 ## Opt-in debug log files
 
+> Release builds (`-tags production`, which is what the GitHub release
+> installer ships) contain none of the GUI debug tools: no Debug panel, raw
+> command console, USB trace viewer, diagnostic ZIP export or `--debug` flag.
+> Use a development build, or build with `-tags production,debug`
+> (`DEBUG_BUILD=1 ./scripts/build-windows-installer.sh`). `pedalctl` is unaffected.
+
 Normal launches create no log files. Start the GUI with `--debug` to write one
 timestamped folder per run:
 

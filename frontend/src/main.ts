@@ -20,11 +20,23 @@ const PEDALS = [
 const IDENTITY = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 
 const PAGE = {
-    dashboard: ["Dashboard", "Live pedal values, connection state and pending writes."],
-    calibrate: ["Calibrate", "Capture the real travel of each pedal and apply it to the device."],
-    curve: ["Response curve", "Shape the 11-point response curve for each pedal."],
-    debug: ["Debug", "USB trace, raw commands, config bytes and diagnostic export."],
+    dashboard: ["Pedals", "Live input, response curve and deadzone."],
+    calibrate: ["Calibrate", "Capture the real travel of each pedal."],
+    debug: ["Debug", "Device details, USB trace, raw commands and config bytes."],
 } as const;
+
+// SVG plot geometry (viewBox 0 0 520 420).
+const PAD = 40, PW = 440, PH = 340;
+const sx = (pct: number) => PAD + (pct / 100) * PW;
+const sy = (pct: number) => PAD + (1 - pct / 100) * PH;
+
+const half = (v: number) => Math.round(v * 2) / 2;
+const PRESETS: Record<string, number[]> = {
+    linear: IDENTITY,
+    progressive: IDENTITY.map((x) => half(100 * (x / 100) ** 2)),
+    aggressive: IDENTITY.map((x) => half(100 * (1 - (1 - x / 100) ** 2))),
+    "s-curve": IDENTITY.map((x) => { const t = x / 100; return half(100 * (3 * t * t - 2 * t * t * t)); }),
+};
 
 function byId<T extends HTMLElement = HTMLElement>(id: string): T {
     return document.getElementById(id) as T;
@@ -70,6 +82,7 @@ let lastDebugRefresh = 0;
 let toastTimer: number | undefined;
 let liveStream: any = null;
 let simulatorEnabled = false;
+let debugEnabled = false;
 
 function axisFor(p: number): AxisInfo {
     // The stock app calibrates the output axes (3/4/5); raw axes 0/1/2 often
@@ -135,8 +148,6 @@ async function guard<T>(fn: () => Promise<T>, success?: string): Promise<T | und
 function render(): void {
     renderShell();
     renderPedalCards();
-    renderConnection();
-    renderPending();
     renderCalibration();
     renderWindow();
     renderCurve();
@@ -147,6 +158,7 @@ function render(): void {
 function renderShell(): void {
     const connected = isConnected();
     const sim = !!state?.simulator;
+    const busy = !!state?.busy;
     const dot = byId("conn-dot");
     dot.className = "status-dot" + (connected ? (sim ? " sim" : " online") : "");
     byId("conn-label").textContent = connected
@@ -155,52 +167,89 @@ function renderShell(): void {
 
     const info = state?.info;
     byId("device-mini").textContent = connected
-        ? `${info?.product || "SIMSONN Plus X"} · PID ${fmtHex(info?.pid)} · ${info?.path || ""}`
+        ? `${info?.product || "SIMSONN Plus X"} · fw ${state?.config?.firmwareVersion ?? "—"}`
         : "Connect the pedal to begin.";
 
-    byId("sim-badge").className = "sim-badge" + (sim ? "" : " hidden");
+    byId("sim-badge").classList.toggle("hidden", !sim);
     const simToggle = byId<HTMLInputElement>("sim-toggle");
-    simToggle.closest(".switch")?.classList.toggle("hidden", !simulatorEnabled);
+    simToggle.closest(".switch")?.classList.toggle("hidden", !simulatorEnabled || connected);
     if (connected) simToggle.checked = sim;
 
     byId("connect-btn").classList.toggle("hidden", connected);
     byId("disconnect-btn").classList.toggle("hidden", !connected);
-    byId<HTMLButtonElement>("disconnect-btn").disabled = !!state?.busy;
-    byId<HTMLButtonElement>("save-btn").disabled = !connected || !state?.dirty || !!state?.busy;
-    byId<HTMLButtonElement>("revert-btn").disabled = !connected || !state?.dirty || !!state?.busy;
+    byId<HTMLButtonElement>("disconnect-btn").disabled = busy;
+
+    const dirty = connected && !!state?.dirty;
+    byId("pending").classList.toggle("hidden", !dirty);
+    byId("save-btn").classList.toggle("hidden", !connected);
+    byId<HTMLButtonElement>("save-btn").disabled = !dirty || busy;
+    byId<HTMLButtonElement>("revert-btn").disabled = busy;
+    renderPending();
 
     const [title, subtitle] = PAGE[activeTab];
     byId("page-title").textContent = title;
     byId("page-subtitle").textContent = subtitle;
 }
 
-function renderPedalCards(): void {
+function renderPending(): void {
+    const diff = state?.diff ?? [];
+    const fields = new Set(diff.map((d) => d.field.replace(/\[\d+\]$/, "")));
+    const label = byId("pending-label");
+    label.textContent = fields.size
+        ? `${fields.size} unsaved change${fields.size === 1 ? "" : "s"}`
+        : "Unsaved changes";
+    label.title = fields.size
+        ? `${diff.length} bytes changed:\n${[...fields].join("\n")}`
+        : "";
+}
+
+function buildPedalCards(): void {
     const wrap = byId("pedal-cards");
-    wrap.innerHTML = PEDALS.map((pedal, i) => {
-        const a = axisFor(i);
-        const left = clamp(a.leftDeadband, 0, 100);
-        const right = clamp(a.rightDeadband, 0, 100);
-        return `
-        <article class="pedal-card ${pedal.key}">
+    wrap.innerHTML = PEDALS.map((pedal, i) => `
+        <button class="pedal-card ${pedal.key}" data-pedal="${i}" role="tab" title="Edit ${pedal.name} · axis ${pedal.axis}">
             <div class="pedal-head">
                 <div class="pedal-name"><span class="pedal-dot"></span>${pedal.name}</div>
-                <span class="pedal-axis">axis ${pedal.axis}</span>
+                <span class="pedal-edit">Editing</span>
             </div>
-            <div class="pedal-value"><strong id="pct-${i}">0</strong><span>% travel</span></div>
-            <div class="bar" title="Yellow = deadzone preview">
-                <div class="bar-dead left" id="dead-left-${i}" style="width:${left}%"></div>
-                <div class="bar-dead right" id="dead-right-${i}" style="width:${right}%"></div>
-                <div class="bar-fill" id="bar-${i}" style="width:0%"></div>
-                <div class="bar-out" id="outmark-${i}" style="left:0%"></div>
+            <div class="pedal-value"><strong id="pct-${i}">0</strong><span>%</span></div>
+            <div class="bar">
+                <div class="bar-dead left" id="dead-left-${i}"></div>
+                <div class="bar-dead right" id="dead-right-${i}"></div>
+                <div class="bar-fill" id="bar-${i}"></div>
+                <div class="bar-out" id="outmark-${i}"></div>
             </div>
-            <dl class="pedal-stats">
-                <div class="stat"><dt>angle (A)</dt><dd id="raw-a-${i}">0</dd></div>
-                <div class="stat"><dt>pressure (B)</dt><dd id="raw-b-${i}">0</dd></div>
-                <div class="stat"><dt>curve out</dt><dd id="raw-out-${i}">0%</dd></div>
-                <div class="stat"><dt>source · flag</dt><dd id="raw-src-${i}">angle · 0</dd></div>
-            </dl>
-        </article>`;
-    }).join("");
+            <div class="pedal-raw">
+                <span>travel <b id="raw-travel-${i}">0%</b></span>
+                <span>A <b id="raw-a-${i}">0</b></span>
+                <span>B <b id="raw-b-${i}">0</b></span>
+            </div>
+        </button>`).join("");
+    wrap.querySelectorAll<HTMLButtonElement>(".pedal-card").forEach((card) => {
+        card.addEventListener("click", () => selectPedal(Number(card.dataset.pedal)));
+    });
+}
+
+function renderPedalCards(): void {
+    for (let i = 0; i < PEDALS.length; i++) {
+        const card = document.querySelector<HTMLElement>(`.pedal-card[data-pedal="${i}"]`);
+        card?.classList.toggle("is-selected", i === curvePedal);
+        card?.setAttribute("aria-selected", String(i === curvePedal));
+        if (i === curvePedal) continue; // the editor keeps the selected pedal in sync
+        const a = axisFor(i);
+        byId(`dead-left-${i}`).style.width = `${clamp(a.leftDeadband, 0, 100)}%`;
+        byId(`dead-right-${i}`).style.width = `${clamp(a.rightDeadband, 0, 100)}%`;
+    }
+}
+
+function selectPedal(p: number): void {
+    if (p === curvePedal) return;
+    curvePedal = p;
+    curveHoldUntil = 0;
+    windowHoldUntil = 0;
+    renderPedalCards();
+    renderWindow();
+    renderCurve();
+    updateLive();
 }
 
 function updateLive(): void {
@@ -213,117 +262,87 @@ function updateLive(): void {
         pct.textContent = String(Math.round(out));
         byId(`bar-${i}`).style.width = `${raw}%`;
         byId(`outmark-${i}`).style.left = `${out}%`;
+        byId(`raw-travel-${i}`).textContent = `${Math.round(raw)}%`;
         byId(`raw-a-${i}`).textContent = String(l.a ?? 0);
         byId(`raw-b-${i}`).textContent = String(l.b ?? 0);
-        byId(`raw-out-${i}`).textContent = `${out.toFixed(1)}%`;
-        byId(`raw-src-${i}`).textContent = `${l.source ?? "angle"} · ${l.flag ?? 0}`;
         const srcA = document.getElementById(`src-a-${i}`);
         const srcB = document.getElementById(`src-b-${i}`);
         if (srcA) srcA.textContent = String(l.a ?? 0);
         if (srcB) srcB.textContent = String(l.b ?? 0);
     }
+    updateLiveMarker();
 }
 
-function renderConnection(): void {
-    const info = state?.info;
-    const cfg = state?.config;
-    byId("dash-fw").textContent = info
-        ? `fw ${cfg?.firmwareVersion ?? "—"} / ${cfg?.firmwareSub ?? "—"}`
-        : "—";
-    const rows: Array<[string, string]> = [
-        ["Device", info?.deviceName || info?.product || "—"],
-        ["Interface", info?.path || "—"],
-        ["VID / PID", `${fmtHex(info?.vid)} / ${fmtHex(info?.pid)}`],
-        ["Serial", info?.serial || "—"],
-        ["Signature", info?.signature || "—"],
-        ["Live source", info?.liveSource || "—"],
-        ["Config CRC", fmtCrc(cfg?.crc32)],
-        ["Backup", state?.backupPath || "—"],
-    ];
-    byId("connection-details").innerHTML = rows.map(([k, v]) =>
-        `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("");
-}
-
-function renderPending(): void {
-    const diff = state?.diff ?? [];
-    const summary = byId("pending-summary");
-    if (!diff.length) {
-        summary.textContent = "No pending changes.";
-        return;
-    }
-    const groups = new Map<string, number>();
-    for (const d of diff) {
-        const key = d.field.replace(/\[\d+\]$/, "");
-        groups.set(key, (groups.get(key) ?? 0) + 1);
-    }
-    const list = [...groups.entries()].slice(0, 10)
-        .map(([field, count]) => `<li><span>${esc(field)}</span><b>${count} B</b></li>`).join("");
-    summary.innerHTML = `<strong>${diff.length} bytes</strong> changed in ${groups.size} field${groups.size === 1 ? "" : "s"}.
-        <ul class="diff-list">${list}</ul>`;
+// The joystick source reports the device's own output, so pedal travel is
+// unknown; only the output level can be drawn. Otherwise the marker sits on
+// the locally computed response, so it follows edits before they reach the
+// device.
+function updateLiveMarker(): void {
+    const dot = document.getElementById("live-dot");
+    if (!dot) return;
+    const gx = byId("live-x");
+    const gy = byId("live-y");
+    const connected = isConnected();
+    const l = liveFor(curvePedal);
+    const joystick = state?.info?.liveSource === "joystick";
+    const raw = clamp(l.rawPercent ?? 0, 0, 100);
+    const out = joystick
+        ? clamp(l.outPercent ?? 0, 0, 100)
+        : curveAtPoints(curvePoints, windowedRaw(raw, windowStart, windowEnd));
+    dot.classList.toggle("hidden", !connected || joystick);
+    gx.classList.toggle("hidden", !connected || joystick);
+    gy.classList.toggle("hidden", !connected);
+    dot.setAttribute("cx", String(sx(raw)));
+    dot.setAttribute("cy", String(sy(out)));
+    gx.setAttribute("x1", String(sx(raw)));
+    gx.setAttribute("x2", String(sx(raw)));
+    gy.setAttribute("y1", String(sy(out)));
+    gy.setAttribute("y2", String(sy(out)));
 }
 
 function renderCalibration(): void {
     const running = !!state?.calibrating;
-    byId("cal-state-pill").textContent = running ? "Recording" : (calibResults ? "Captured" : "Idle");
-    byId<HTMLButtonElement>("cal-start-btn").disabled = !isConnected() || running || !!state?.busy;
-    byId<HTMLButtonElement>("cal-finish-btn").disabled = !running;
-    byId<HTMLButtonElement>("cal-cancel-btn").disabled = !running;
-    byId<HTMLButtonElement>("cal-apply-btn").disabled = !calibResults || !!state?.busy;
+    const captured = !running && !!calibResults;
+    const busy = !!state?.busy;
+    const step = running ? 1 : captured ? 2 : 0;
 
-    const steps = document.querySelectorAll<HTMLElement>(".step");
-    steps.forEach((step, idx) => {
-        step.classList.toggle("is-active", running && idx === 1);
-        step.classList.toggle("is-done", !running && !!calibResults);
+    byId("cal-state-pill").textContent = running ? "Recording" : captured ? "Captured" : "Idle";
+    byId("cal-state-pill").classList.toggle("live", running);
+    document.querySelectorAll<HTMLElement>("#cal-steps li").forEach((li) => {
+        const n = Number(li.dataset.step);
+        li.classList.toggle("is-active", n === step);
+        li.classList.toggle("is-done", n < step);
     });
 
+    const start = byId<HTMLButtonElement>("cal-start-btn");
+    start.classList.toggle("hidden", running);
+    start.textContent = captured ? "Start over" : "Start";
+    start.className = `btn ${captured ? "ghost" : "primary"}${running ? " hidden" : ""}`;
+    start.disabled = !isConnected() || busy;
+    byId("cal-finish-btn").classList.toggle("hidden", !running);
+    byId("cal-apply-btn").classList.toggle("hidden", !captured);
+    byId<HTMLButtonElement>("cal-apply-btn").disabled = busy;
+    byId("cal-cancel-btn").classList.toggle("hidden", !running && !captured);
+    byId("cal-cancel-btn").textContent = captured ? "Discard" : "Cancel";
+
+    const status = byId("cal-status");
     if (running) {
         const elapsed = calibStartedAt ? (Date.now() - calibStartedAt) / 1000 : 0;
         const samples = state?.calibrationSamples ?? [0, 0, 0];
-        const source = state?.info?.liveSource || "—";
-        byId("cal-status").textContent =
-            `Recording ${elapsed.toFixed(1)}s · samples ${samples.join(" / ")} · source ${source}. ` +
-            "Axis is at full range. Press every pedal to a comfortable maximum, then Finish.";
-    } else if (calibResults) {
-        byId("cal-status").textContent = "Capture complete. Review the values, then apply and save.";
+        status.textContent = `Recording ${elapsed.toFixed(1)} s · ${samples.join(" / ")} samples`;
+    } else if (!captured) {
+        status.textContent = isConnected()
+            ? "Keep every pedal released for the first 0.3 s after Start; that is used as the resting position."
+            : "Connect the pedal to calibrate.";
     } else {
-        byId("cal-status").textContent =
-            "The sampled axis is temporarily set to full range (-32767..32767), with the curve and window bypassed. The first 100 ms are ignored; press every pedal smoothly to a comfortable maximum, then click Finish. Captured min/max are raw sensor counts, so a span smaller than 32767 is normal.";
+        status.textContent = "";
     }
 
-    const sources = byId("cal-sources");
-    const nextSourcesKey = (state?.sources ?? [0, 1, 0]).join(",");
-    if (nextSourcesKey !== sourcesKey && !document.activeElement?.closest("#cal-sources")) {
-        sourcesKey = nextSourcesKey;
-        sources.innerHTML = PEDALS.map((pedal, i) => {
-            const src = state?.sources?.[i] ?? 0;
-            const selected = src === 1 ? "pressure" : src === 2 ? "auto" : "angle";
-            return `<div class="source-row">
-                <div class="name"><span class="pedal-dot" style="background:var(--${pedal.key})"></span>${pedal.name}</div>
-                <div class="muted" style="font-family:var(--mono);font-size:10.5px">
-                    A <span id="src-a-${i}">0</span> · B <span id="src-b-${i}">0</span>
-                </div>
-                <select class="input" data-source="${i}" style="width:120px">
-                    <option value="angle" ${selected === "angle" ? "selected" : ""}>Angle (A)</option>
-                    <option value="pressure" ${selected === "pressure" ? "selected" : ""}>Pressure (B)</option>
-                    <option value="auto" ${selected === "auto" ? "selected" : ""}>Auto-detect</option>
-                </select>
-            </div>`;
-        }).join("");
-        sources.querySelectorAll<HTMLSelectElement>("select[data-source]").forEach((sel) => {
-            sel.addEventListener("change", async () => {
-                const idx = Number(sel.dataset.source);
-                await guard(() => Service.SetSource(idx, sel.value), `${PEDALS[idx].name} source: ${sel.value}`);
-                sourcesKey = "";
-                await refreshState();
-            });
-        });
-    }
+    renderSources();
 
     const results = byId("cal-results");
-    if (!calibResults) {
-        results.textContent = "Start a capture to see results.";
-        return;
-    }
+    results.classList.toggle("hidden", !captured);
+    if (!captured || !calibResults) return;
     const head = `<div class="result-row header">
         <span>Pedal</span><span>min</span><span>centre</span><span>max</span>
         <span>span</span><span>A / B span</span><span>status</span></div>`;
@@ -331,8 +350,9 @@ function renderCalibration(): void {
         const idx = Number(r.pedal);
         const pedal = PEDALS[idx] ?? PEDALS[0];
         const src = Number(r.source) === 1 ? "pressure" : "angle";
-        const statusText = r.suspect ? "suspect" : r.moved ? (r.inverted ? "inverted" : "moved") : "not moved";
-        const statusClass = r.suspect ? "bad" : r.moved ? "ok" : "bad";
+        const statusText = r.suspect ? "suspect" : !r.moved ? "not moved"
+            : r.directionUnknown ? "moved · direction?" : r.inverted ? "inverted" : "moved";
+        const statusClass = r.suspect || !r.moved ? "bad" : r.directionUnknown ? "warn" : "ok";
         const title = [r.warning, r.inverted ? "inverted sensor (count decreases when pressed)" : "", "source: " + src]
             .filter(Boolean).join(" · ");
         return `<div class="result-row">
@@ -345,10 +365,39 @@ function renderCalibration(): void {
             <span class="${statusClass}" title="${esc(title)}">${statusText}</span>
         </div>`;
     }).join("");
-    const warning = calibResults.find((r) => r.suspect)?.warning;
-    results.innerHTML = head + body + (warning
-        ? `<p class="muted" style="grid-column:1/-1;margin-top:10px">${esc(warning)}</p>`
-        : "");
+    const warning = (calibResults.find((r) => r.suspect) ?? calibResults.find((r) => r.moved && r.warning))?.warning;
+    results.innerHTML = head + body
+        + (warning ? `<p class="hint warn-text">${esc(warning)}</p>` : "")
+        + `<p class="hint">Values are raw sensor counts; a span well below 32767 is normal. Pedals that did not move are left unchanged.</p>`;
+}
+
+function renderSources(): void {
+    const sources = byId("cal-sources");
+    const nextSourcesKey = (state?.sources ?? [0, 1, 0]).join(",");
+    if (nextSourcesKey === sourcesKey || document.activeElement?.closest("#cal-sources")) return;
+    sourcesKey = nextSourcesKey;
+    sources.innerHTML = PEDALS.map((pedal, i) => {
+        const src = state?.sources?.[i] ?? 0;
+        const selected = src === 1 ? "pressure" : src === 2 ? "auto" : "angle";
+        const opt = (v: string, label: string) =>
+            `<option value="${v}" ${selected === v ? "selected" : ""}>${label}</option>`;
+        return `<div class="source-row">
+            <div class="name"><span class="pedal-dot" style="background:var(--${pedal.key})"></span>${pedal.name}</div>
+            <div class="source-live">A <span id="src-a-${i}">0</span> · B <span id="src-b-${i}">0</span></div>
+            <select class="input" data-source="${i}">
+                ${opt("angle", "Angle (A)")}${opt("pressure", "Pressure (B)")}${opt("auto", "Auto-detect")}
+            </select>
+        </div>`;
+    }).join("");
+    sources.querySelectorAll<HTMLSelectElement>("select[data-source]").forEach((sel) => {
+        sel.addEventListener("change", async () => {
+            const idx = Number(sel.dataset.source);
+            await guard(() => Service.SetSource(idx, sel.value), `${PEDALS[idx].name} source: ${sel.value}`);
+            sourcesKey = "";
+            sel.blur();
+            await refreshState();
+        });
+    });
 }
 
 function renderWindow(): void {
@@ -367,42 +416,47 @@ function renderWindow(): void {
 }
 
 function updateWindowUI(): void {
-    const range = byId("dual-range");
-    const left = byId("dual-left");
-    const right = byId("dual-right");
-    const fill = byId("dual-fill");
     const start = clamp(windowStart, 0, 100);
     const end = clamp(windowEnd, 0, 100);
+    const left = byId("dual-left");
+    const right = byId("dual-right");
     left.style.left = `${start}%`;
     right.style.left = `${end}%`;
+    left.setAttribute("aria-valuenow", String(start));
+    right.setAttribute("aria-valuenow", String(end));
     const leftVal = byId("dual-left-val");
     const rightVal = byId("dual-right-val");
     leftVal.style.left = `${start}%`;
     rightVal.style.left = `${end}%`;
-    leftVal.textContent = String(start);
-    rightVal.textContent = String(end);
+    leftVal.textContent = `${start}%`;
+    rightVal.textContent = `${end}%`;
+    const fill = byId("dual-fill");
     fill.style.left = `${start}%`;
     fill.style.width = `${Math.max(0, end - start)}%`;
-    byId("window-readout").textContent = `${start}% → ${end}%`;
-    byId("window-start").textContent = String(start);
-    byId("window-end").textContent = String(end);
+
     const startInput = byId<HTMLInputElement>("window-start-input");
     const endInput = byId<HTMLInputElement>("window-end-input");
     if (document.activeElement !== startInput) startInput.value = String(start);
     if (document.activeElement !== endInput) endInput.value = String(end);
-    byId("window-stored").textContent = `device: left ${start} · right ${100 - end}`;
-    left.setAttribute("aria-valuenow", String(start));
-    right.setAttribute("aria-valuenow", String(end));
-    if (range) {
-        range.dataset.start = String(start);
-        range.dataset.end = String(end);
-    }
-    // Keep the dashboard yellow zones in sync for the selected pedal.
+
+    // Deadzone shading on the chart and on the selected pedal's card.
+    const deadLeft = byId("curve-dead-left");
+    const deadRight = byId("curve-dead-right");
+    deadLeft.setAttribute("x", String(PAD));
+    deadLeft.setAttribute("y", String(PAD));
+    deadLeft.setAttribute("height", String(PH));
+    deadLeft.setAttribute("width", String((start / 100) * PW));
+    deadRight.setAttribute("x", String(sx(end)));
+    deadRight.setAttribute("y", String(PAD));
+    deadRight.setAttribute("height", String(PH));
+    deadRight.setAttribute("width", String(((100 - end) / 100) * PW));
     const dl = document.getElementById(`dead-left-${curvePedal}`);
     const dr = document.getElementById(`dead-right-${curvePedal}`);
     if (dl) dl.style.width = `${start}%`;
     if (dr) dr.style.width = `${100 - end}%`;
+
     updateCurveResponse();
+    updateLiveMarker();
 }
 
 function beginWindowDrag(side: "left" | "right", ev: PointerEvent): void {
@@ -411,7 +465,7 @@ function beginWindowDrag(side: "left" | "right", ev: PointerEvent): void {
     const range = byId("dual-range");
     const move = (e: PointerEvent) => {
         const rect = range.getBoundingClientRect();
-        let pct = clamp(Math.round(((e.clientX - rect.left) / rect.width) * 100), 0, 100);
+        const pct = clamp(Math.round(((e.clientX - rect.left) / rect.width) * 100), 0, 100);
         if (side === "left") {
             windowStart = Math.min(pct, windowEnd - 1);
         } else {
@@ -421,7 +475,6 @@ function beginWindowDrag(side: "left" | "right", ev: PointerEvent): void {
     };
     const up = async () => {
         window.removeEventListener("pointermove", move);
-        window.removeEventListener("pointerup", up);
         windowDragging = false;
         windowHoldUntil = Date.now() + 1200;
         await commitWindow();
@@ -431,21 +484,21 @@ function beginWindowDrag(side: "left" | "right", ev: PointerEvent): void {
 }
 
 async function commitWindow(): Promise<void> {
+    if (!isConnected()) return;
     const both = byId<HTMLInputElement>("curve-both").checked;
+    const liveApply = byId<HTMLInputElement>("curve-live").checked;
     await guard(async () => {
         await Service.SetDeadbandWindow(curvePedal, windowStart, windowEnd, both);
-        await Service.ApplyLive(curvePedal);
+        if (liveApply) await Service.ApplyLive(curvePedal);
     });
     await refreshState();
 }
 
 function curveAtPoints(points: number[], x: number): number {
-    const clamped = clamp(x, 0, 100);
-    const pos = clamped / 10;
+    const pos = clamp(x, 0, 100) / 10;
     const i = Math.floor(pos);
     if (i >= points.length - 1) return points[points.length - 1];
-    const frac = pos - i;
-    return points[i] + (points[i + 1] - points[i]) * frac;
+    return points[i] + (points[i + 1] - points[i]) * (pos - i);
 }
 
 function windowedRaw(raw: number, start: number, end: number): number {
@@ -454,154 +507,125 @@ function windowedRaw(raw: number, start: number, end: number): number {
 }
 
 function updateCurveResponse(): void {
-    const el = document.getElementById("curve-response") as unknown as SVGPolylineElement | null;
+    const el = document.getElementById("curve-response");
     if (!el) return;
-    const PAD = 40, PW = 440, PH = 340;
-    const x = (pct: number) => PAD + (pct / 100) * PW;
-    const y = (pct: number) => PAD + (1 - pct / 100) * PH;
     const start = clamp(windowStart, 0, 100);
     const end = clamp(windowEnd, 0, 100);
+    const flat = start === 0 && end === 100;
+    el.classList.toggle("hidden", flat);
+    if (flat) return;
     const pts: string[] = [];
     for (let raw = 0; raw <= 100; raw++) {
-        const effective = windowedRaw(raw, start, end);
-        pts.push(`${x(raw)},${y(curveAtPoints(curvePoints, effective))}`);
+        pts.push(`${sx(raw)},${sy(curveAtPoints(curvePoints, windowedRaw(raw, start, end)))}`);
     }
     el.setAttribute("points", pts.join(" "));
 }
 
+function buildCurveChart(): void {
+    let grid = "";
+    for (let i = 0; i <= 10; i++) {
+        const gx = sx(i * 10), gy = sy(i * 10);
+        grid += `<line class="curve-grid-line" x1="${gx}" y1="${PAD}" x2="${gx}" y2="${PAD + PH}"/>`;
+        grid += `<line class="curve-grid-line" x1="${PAD}" y1="${gy}" x2="${PAD + PW}" y2="${gy}"/>`;
+        grid += `<text class="curve-grid-label" x="${gx}" y="${PAD + PH + 18}" text-anchor="middle">${i * 10}</text>`;
+        grid += `<text class="curve-grid-label" x="${PAD - 10}" y="${gy + 4}" text-anchor="end">${i * 10}</text>`;
+    }
+    byId("curve-grid").innerHTML = grid;
+    byId("curve-points").innerHTML = IDENTITY.map((x, i) =>
+        `<circle class="curve-point" data-index="${i}" cx="${sx(x)}" cy="${sy(x)}" r="6"/>`).join("");
+
+    // Grab the nearest point anywhere in its column, not only on the 6 px dot.
+    const svg = byId("curve-svg") as unknown as SVGSVGElement;
+    svg.addEventListener("pointerdown", (ev) => {
+        const rect = svg.getBoundingClientRect();
+        const vx = ((ev.clientX - rect.left) / rect.width) * 520;
+        const vy = ((ev.clientY - rect.top) / rect.height) * 420;
+        if (vx < PAD - 16 || vx > PAD + PW + 16 || vy < PAD - 16 || vy > PAD + PH + 16) return;
+        ev.preventDefault();
+        const index = clamp(Math.round(((vx - PAD) / PW) * 10), 0, 10);
+        startCurveDrag(svg, index, ev);
+    });
+}
+
+function drawCurve(): void {
+    const line = curvePoints.map((v, i) => `${sx(i * 10)},${sy(v)}`).join(" ");
+    byId("curve-line").setAttribute("points", line);
+    const area = curvePoints.map((v, i) => `${sx(i * 10)} ${sy(v)}`).join(" L ");
+    byId("curve-area").setAttribute("d", `M ${sx(0)} ${PAD + PH} L ${area} L ${sx(100)} ${PAD + PH} Z`);
+    document.querySelectorAll<SVGCircleElement>("#curve-points .curve-point").forEach((c, i) => {
+        c.setAttribute("cy", String(sy(curvePoints[i])));
+    });
+    updateCurveResponse();
+    updateLiveMarker();
+    byId("curve-raw").textContent = `stored ${curvePoints.map((v) => Math.round(v * 2 - 100)).join(",")}`;
+    document.querySelectorAll<HTMLButtonElement>("#curve-presets .preset").forEach((btn) => {
+        const preset = PRESETS[btn.dataset.preset ?? ""];
+        btn.classList.toggle("is-active", !!preset && preset.every((v, i) => Math.abs(v - curvePoints[i]) < 0.6));
+    });
+}
+
 function renderCurve(): void {
+    const pedal = PEDALS[curvePedal];
+    const card = byId("curve-card");
+    card.className = `card curve-card ${pedal.key}`;
+    byId("curve-title").textContent = pedal.name;
+
+    const axisInvert = byId<HTMLInputElement>("axis-invert");
+    if (document.activeElement !== axisInvert) axisInvert.checked = !!axisFor(curvePedal).inverted;
+    const disabled = !isConnected();
+    card.closest(".editor")?.classList.toggle("is-disabled", disabled);
+
     if (curveDragging) return;
-    if (!curveDragging && Date.now() > curveHoldUntil) {
+    if (Date.now() > curveHoldUntil) {
         const stored = axisFor(curvePedal).curvePercent;
         if (stored && stored.length === 11) {
             curvePoints = stored.map((v) => Math.round(v * 10) / 10);
         }
     }
-    document.querySelectorAll<HTMLButtonElement>("#curve-tabs button").forEach((btn) => {
-        btn.classList.toggle("is-active", Number(btn.dataset.pedal) === curvePedal);
-    });
-
-    const axisInvert = byId<HTMLInputElement>("axis-invert");
-    if (document.activeElement !== axisInvert) {
-        axisInvert.checked = !!axisFor(curvePedal).inverted;
-    }
-
-    const svg = document.querySelector<SVGSVGElement>("#curve-svg")!;
-    const W = 520, H = 420, PAD = 40, PW = 440, PH = 340;
-    const x = (pct: number) => PAD + (pct / 100) * PW;
-    const y = (pct: number) => PAD + (1 - pct / 100) * PH;
-
-    if (!svg.querySelector("defs")) {
-        const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
-        defs.innerHTML = `<linearGradient id="curveGradient" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#6ee7b7"/><stop offset="100%" stop-color="#6ee7b7" stop-opacity="0"/>
-        </linearGradient>`;
-        svg.insertBefore(defs, svg.firstChild);
-    }
-
-    const startPct = clamp(windowStart, 0, 100);
-    const endPct = clamp(windowEnd, 0, 100);
-    const deadLeft = byId("curve-dead-left") as unknown as SVGRectElement;
-    const deadRight = byId("curve-dead-right") as unknown as SVGRectElement;
-    deadLeft.setAttribute("x", String(PAD));
-    deadLeft.setAttribute("y", String(PAD));
-    deadLeft.setAttribute("height", String(PH));
-    deadLeft.setAttribute("width", String((startPct / 100) * PW));
-    deadRight.setAttribute("x", String(x(endPct)));
-    deadRight.setAttribute("y", String(PAD));
-    deadRight.setAttribute("height", String(PH));
-    deadRight.setAttribute("width", String(((100 - endPct) / 100) * PW));
-
-    const grid = byId("curve-grid");
-    let gridHTML = "";
-    for (let i = 0; i <= 10; i++) {
-        const gx = x(i * 10), gy = y(i * 10);
-        gridHTML += `<line class="curve-grid-line" x1="${gx}" y1="${PAD}" x2="${gx}" y2="${PAD + PH}"/>`;
-        gridHTML += `<line class="curve-grid-line" x1="${PAD}" y1="${gy}" x2="${PAD + PW}" y2="${gy}"/>`;
-        gridHTML += `<text class="curve-grid-label" x="${gx}" y="${H - 14}" text-anchor="middle">${i * 10}</text>`;
-        gridHTML += `<text class="curve-grid-label" x="${PAD - 10}" y="${gy + 4}" text-anchor="end">${i * 10}</text>`;
-    }
-    grid.innerHTML = gridHTML;
-
-    const identity = byId("curve-identity") as unknown as SVGLineElement;
-    identity.setAttribute("x1", String(PAD));
-    identity.setAttribute("y1", String(PAD + PH));
-    identity.setAttribute("x2", String(PAD + PW));
-    identity.setAttribute("y2", String(PAD));
-
-    const pts = curvePoints.map((v, i) => `${x(i * 10)},${y(v)}`).join(" ");
-    const line = byId("curve-line") as unknown as SVGPolylineElement;
-    line.setAttribute("points", pts);
-    const area = byId("curve-area") as unknown as SVGPathElement;
-    const areaPoints = curvePoints.map((v, i) => `${x(i * 10)} ${y(v)}`).join(" L ");
-    area.setAttribute("d", `M ${x(0)} ${PAD + PH} L ${areaPoints} L ${x(100)} ${PAD + PH} Z`);
-    updateCurveResponse();
-
-    const pointGroup = byId("curve-points");
-    pointGroup.innerHTML = curvePoints.map((v, i) =>
-        `<circle class="curve-point" data-index="${i}" cx="${x(i * 10)}" cy="${y(v)}" r="6"/>`).join("");
-    pointGroup.querySelectorAll<SVGCircleElement>(".curve-point").forEach((circle) => {
-        circle.addEventListener("pointerdown", (ev) => {
-            ev.preventDefault();
-            const index = Number((ev.target as SVGCircleElement).dataset.index);
-            startCurveDrag(svg, index, x, y, PW, PH, PAD);
-        });
-    });
-
-    byId("curve-values").innerHTML = curvePoints.map((v, i) =>
-        `<div class="curve-value"><span>${i * 10}%</span><b>${v.toFixed(1)}%</b></div>`).join("");
-    byId("curve-raw").textContent = `stored ${curvePoints.map((v) => Math.round(v * 2 - 100)).join(",")}`;
+    drawCurve();
 }
 
-let curveDragCleanup: (() => void) | null = null;
-function startCurveDrag(
-    svg: SVGSVGElement,
-    index: number,
-    x: (n: number) => number,
-    y: (n: number) => number,
-    PW: number,
-    PH: number,
-    PAD: number,
-): void {
+function startCurveDrag(svg: SVGSVGElement, index: number, ev: PointerEvent): void {
     curveDragging = true;
-    curveDragCleanup?.();
     const circle = svg.querySelector<SVGCircleElement>(`circle[data-index="${index}"]`);
     circle?.classList.add("is-dragging");
+    const tip = byId("curve-tip");
+    const tipText = tip.querySelector("text")!;
+    tip.classList.remove("hidden");
 
-    const move = (ev: PointerEvent) => {
+    const move = (e: PointerEvent) => {
         const rect = svg.getBoundingClientRect();
-        const svgY = ((ev.clientY - rect.top) / rect.height) * 420;
-        const value = Math.round(clamp((1 - (svgY - PAD) / PH) * 100, 0, 100));
+        const vy = ((e.clientY - rect.top) / rect.height) * 420;
+        const value = Math.round(clamp((1 - (vy - PAD) / PH) * 100, 0, 100));
         curvePoints[index] = value;
-        circle?.setAttribute("cy", String(y(value)));
-        const pts = curvePoints.map((v, i) => `${x(i * 10)},${y(v)}`).join(" ");
-        (byId("curve-line") as unknown as SVGPolylineElement).setAttribute("points", pts);
-        const areaPoints = curvePoints.map((v, i) => `${x(i * 10)} ${y(v)}`).join(" L ");
-        (byId("curve-area") as unknown as SVGPathElement)
-            .setAttribute("d", `M ${x(0)} ${PAD + PH} L ${areaPoints} L ${x(100)} ${PAD + PH} Z`);
-        updateCurveResponse();
-        byId("curve-values").innerHTML = curvePoints.map((v, i) =>
-            `<div class="curve-value"><span>${i * 10}%</span><b>${v.toFixed(1)}%</b></div>`).join("");
-        byId("curve-raw").textContent = `stored ${curvePoints.map((v) => Math.round(v * 2 - 100)).join(",")}`;
+        drawCurve();
+        const tx = clamp(sx(index * 10) - 32, PAD, PAD + PW - 64);
+        const ty = sy(value) - 34 < 2 ? sy(value) + 12 : sy(value) - 34;
+        tip.setAttribute("transform", `translate(${tx} ${ty})`);
+        tipText.textContent = `${index * 10}% → ${value}%`;
     };
     const up = async () => {
+        window.removeEventListener("pointermove", move);
         curveDragging = false;
-        curveDragCleanup?.();
-        curveDragCleanup = null;
         curveHoldUntil = Date.now() + 1200;
         circle?.classList.remove("is-dragging");
+        tip.classList.add("hidden");
         await applyCurve();
     };
-    const cleanup = () => {
-        window.removeEventListener("pointermove", move);
-        window.removeEventListener("pointerup", up);
-    };
-    curveDragCleanup = cleanup;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up, { once: true });
+    move(ev);
+}
+
+async function setCurve(points: number[]): Promise<void> {
+    curvePoints = [...points];
+    curveHoldUntil = Date.now() + 1200;
+    drawCurve();
+    await applyCurve();
 }
 
 async function applyCurve(): Promise<void> {
+    if (!isConnected()) return;
     const both = byId<HTMLInputElement>("curve-both").checked;
     const liveApply = byId<HTMLInputElement>("curve-live").checked;
     await guard(async () => {
@@ -628,6 +652,8 @@ function renderDebug(): void {
         ["Path", info?.path || "—"],
         ["Usage page", fmtHex(info?.usagePage)],
         ["Serial", info?.serial || "—"],
+        ["Config CRC", fmtCrc(state?.config?.crc32)],
+        ["Backup", state?.backupPath || "—"],
         ["Live protocol", state?.last?.version ? `v${state.last.version}` : "—"],
         ["Trace frames", String(state?.traceCount ?? 0)],
         ["Last error", state?.lastError || "—"],
@@ -785,7 +811,6 @@ async function startCalibration(): Promise<void> {
     calibStartedAt = Date.now();
     const ok = await guard(() => Service.StartCalibration());
     if (ok !== undefined) {
-        toast("Calibration started. Axis reset to full range. Release all pedals, then press each one smoothly.");
         await refreshState();
     }
 }
@@ -794,8 +819,7 @@ async function finishCalibration(): Promise<void> {
     const res = await guard(() => Service.FinishCalibration());
     if (Array.isArray(res)) {
         calibResults = res;
-        toast("Capture complete. Review the min/centre/max values.");
-        await refreshState();
+                await refreshState();
     }
 }
 
@@ -828,6 +852,7 @@ async function cancelCalibration(): Promise<void> {
 }
 
 function switchTab(tab: keyof typeof PAGE): void {
+    if (tab === "debug" && !debugEnabled) tab = "dashboard";
     activeTab = tab;
     document.querySelectorAll(".nav-item").forEach((btn) => {
         btn.classList.toggle("is-active", (btn as HTMLElement).dataset.tab === tab);
@@ -840,7 +865,7 @@ function switchTab(tab: keyof typeof PAGE): void {
         renderDebug();
         void refreshTrace();
     }
-    if (tab === "curve") render();
+    if (tab === "dashboard") render();
 }
 
 /* ------------------------------------------------------------------ */
@@ -858,28 +883,10 @@ byId("revert-btn").addEventListener("click", async () => {
     await guard(async () => Service.Revert(), "Pending changes reverted");
     await refreshState();
 });
-byId("backup-btn").addEventListener("click", async () => {
-    const path = await guard(() => Service.BackupNow(), "Backup written");
-    if (path) toast(`Backup: ${path}`, "ok");
-});
-byId("dump-btn").addEventListener("click", async () => {
-    const path = await guard(() => Service.ExportDiagnostics(), "Diagnostic ZIP written");
-    if (path) toast(`Diagnostics: ${path}`, "ok");
-});
-
 byId("cal-start-btn").addEventListener("click", () => void startCalibration());
 byId("cal-finish-btn").addEventListener("click", () => void finishCalibration());
 byId("cal-apply-btn").addEventListener("click", () => void applyCalibration());
 byId("cal-cancel-btn").addEventListener("click", () => void cancelCalibration());
-
-document.querySelectorAll<HTMLButtonElement>("#curve-tabs button").forEach((btn) => {
-    btn.addEventListener("click", () => {
-        curvePedal = Number(btn.dataset.pedal);
-        curveHoldUntil = 0;
-        renderWindow();
-        renderCurve();
-    });
-});
 
 byId("dual-left").addEventListener("pointerdown", (ev) => beginWindowDrag("left", ev as PointerEvent));
 byId("dual-right").addEventListener("pointerdown", (ev) => beginWindowDrag("right", ev as PointerEvent));
@@ -892,7 +899,7 @@ async function readWindowInputs(): Promise<void> {
     start = clamp(Math.round(start), 0, 99);
     end = clamp(Math.round(end), 1, 100);
     if (start >= end) {
-        toast("Response window needs start < end", "warn");
+        toast("The deadzone start must be below the end.", "warn");
         updateWindowUI();
         return;
     }
@@ -927,24 +934,17 @@ for (const [id, side] of [["dual-left", "left"], ["dual-right", "right"]] as con
         }
     });
 }
-byId("curve-reset").addEventListener("click", async () => {
-    curvePoints = [...IDENTITY];
-    curveHoldUntil = Date.now() + 1200;
-    renderCurve();
-    await applyCurve();
+document.querySelectorAll<HTMLButtonElement>("#curve-presets .preset").forEach((btn) => {
+    btn.addEventListener("click", () => void setCurve(PRESETS[btn.dataset.preset ?? "linear"] ?? IDENTITY));
 });
-byId("curve-invert").addEventListener("click", async () => {
-    curvePoints = curvePoints.map((v) => Math.round((100 - v) * 10) / 10);
-    curveHoldUntil = Date.now() + 1200;
-    renderCurve();
-    await applyCurve();
-});
+byId("curve-invert").addEventListener("click", () =>
+    void setCurve(curvePoints.map((v) => Math.round((100 - v) * 10) / 10)));
 byId<HTMLInputElement>("axis-invert").addEventListener("change", async (ev) => {
     const inverted = (ev.target as HTMLInputElement).checked;
     const both = byId<HTMLInputElement>("curve-both").checked;
     await guard(
         () => Service.SetInverted(curvePedal, inverted, both),
-        `${PEDALS[curvePedal].name} axis ${inverted ? "inverted" : "normal"}`,
+        `${PEDALS[curvePedal].name} direction ${inverted ? "reversed" : "normal"}. Save and reconnect to apply on the device.`,
     );
     await refreshState();
 });
@@ -1032,11 +1032,22 @@ async function initFeatures(): Promise<void> {
         simulatorEnabled = false;
     }
     if (!simulatorEnabled) {
-        byId("sim-toggle").closest(".switch")?.classList.add("hidden");
         byId("sim-panel").classList.add("hidden");
     }
+    try {
+        debugEnabled = await Service.DebugEnabled();
+    } catch {
+        debugEnabled = false;
+    }
+    // The Debug tab starts hidden in the markup so release builds never flash it.
+    byId("nav-debug").classList.toggle("hidden", !debugEnabled);
+    if (!debugEnabled && activeTab === "debug") switchTab("dashboard");
+    renderShell();
 }
 
+buildPedalCards();
+buildCurveChart();
+render();
 void initFeatures();
 startLiveStream();
 void refreshState();

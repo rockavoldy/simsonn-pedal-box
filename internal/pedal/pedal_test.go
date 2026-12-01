@@ -90,13 +90,11 @@ func TestPFPayload(t *testing.T) {
 func TestCalibrationRecorderRejectsClippedCapture(t *testing.T) {
 	r := NewCalibrationRecorder(time.Now().Add(-time.Second))
 	o := Output{}
-	o.Pedals[0].A = -32662
-	o.Pedals[0].B = -32662
-	r.Add(o, time.Now())
-	o.Pedals[0].A = 31128
-	o.Pedals[0].B = 31128
-	r.Add(o, time.Now())
-	r.Add(o, time.Now())
+	for _, v := range []int16{-32662, -32662, -32662, 31128, 31128, 31128} {
+		o.Pedals[0].A = v
+		o.Pedals[0].B = v
+		r.Add(o, time.Now())
+	}
 	res := r.Results([PedalCount]int{int(SourceAngle), int(SourceAngle), int(SourceAngle)})
 	if !res[0].Suspect || res[0].Warning == "" {
 		t.Fatalf("expected clipped capture to be flagged: %+v", res[0])
@@ -283,7 +281,7 @@ func TestSessionSimCalibrateSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Give the settle window time, then move the virtual pedals.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(CalibrationSettle + 100*time.Millisecond)
 	for p := 0; p < 3; p++ {
 		for _, v := range []float64{0.05, 0.5, 0.95} {
 			if err := s.SetSimPedal(Pedal(p), v); err != nil {
@@ -404,15 +402,11 @@ func TestBackupWritten(t *testing.T) {
 func TestCalibrationAutoSource(t *testing.T) {
 	r := NewCalibrationRecorder(time.Now().Add(-time.Second))
 	o := Output{}
-	o.Pedals[0].A = 100
-	o.Pedals[0].B = 100
-	r.Add(o, time.Now())
-	o.Pedals[0].A = 200
-	o.Pedals[0].B = 400
-	r.Add(o, time.Now())
-	o.Pedals[0].A = 150
-	o.Pedals[0].B = 300
-	r.Add(o, time.Now())
+	for _, ab := range [][2]int16{{100, 100}, {100, 100}, {100, 100}, {200, 400}, {150, 300}, {150, 300}} {
+		o.Pedals[0].A = ab[0]
+		o.Pedals[0].B = ab[1]
+		r.Add(o, time.Now())
+	}
 	res := r.Results([PedalCount]int{int(SourceAuto), int(SourceAuto), int(SourceAuto)})
 	if res[0].Source != SourcePressure {
 		t.Fatalf("auto source = %v, want pressure", res[0].Source)
@@ -1225,5 +1219,132 @@ func TestApplyCalibrationSetsInvertedFlag(t *testing.T) {
 	}
 	if !s.State().Config.Axes[Brake.RawAxis()].Inverted {
 		t.Fatal("expected raw axis to be inverted after apply")
+	}
+}
+
+// A single spike (or a stale pre-reset sample) must not become a calibration
+// end point: only 3-sample medians count.
+func TestCalibrationIgnoresSingleSampleSpike(t *testing.T) {
+	r := NewCalibrationRecorder(time.Now().Add(-time.Second))
+	o := Output{}
+	for _, v := range []int16{-32767, 5000, 5000, 5000, 20000, 20000, 20000} {
+		o.Pedals[0].A = v
+		o.Pedals[0].B = v
+		r.Add(o, time.Now())
+	}
+	res := r.Results([PedalCount]int{int(SourceAngle), int(SourceAngle), int(SourceAngle)})
+	if res[0].Min != 5000 || res[0].Max != 20000 {
+		t.Fatalf("min/max = %d..%d, want 5000..20000", res[0].Min, res[0].Max)
+	}
+	if res[0].Inverted || res[0].DirectionUnknown {
+		t.Fatalf("direction = inverted:%v unknown:%v, want normal", res[0].Inverted, res[0].DirectionUnknown)
+	}
+}
+
+func TestCalibrationMidTravelRestLeavesDirection(t *testing.T) {
+	r := NewCalibrationRecorder(time.Now().Add(-time.Second))
+	o := Output{}
+	// Capture started with the pedal half pressed.
+	for _, v := range []int16{15000, 15000, 15000, 5000, 5000, 5000, 25000, 25000, 25000} {
+		o.Pedals[0].A = v
+		o.Pedals[0].B = v
+		r.Add(o, time.Now())
+	}
+	res := r.Results([PedalCount]int{int(SourceAngle), int(SourceAngle), int(SourceAngle)})
+	if !res[0].DirectionUnknown || res[0].Warning == "" {
+		t.Fatalf("expected an ambiguous direction: %+v", res[0])
+	}
+
+	s, err := OpenSession(SessionOptions{Open: OpenOptions{Sim: true}, BackupDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetInverted(Throttle, true, true); err != nil {
+		t.Fatal(err)
+	}
+	res[0].Inverted = false
+	if _, err := s.ApplyCalibration(res, true); err != nil {
+		t.Fatal(err)
+	}
+	if !s.State().Config.Axes[Throttle.OutputAxis()].Inverted {
+		t.Fatal("an ambiguous capture must not clear the existing Inverted flag")
+	}
+}
+
+// queueTransport replays queued joystick reports, like the OS input buffer.
+type queueTransport struct{ q [][]byte }
+
+func (f *queueTransport) Write(p []byte) (int, error) { return len(p), nil }
+func (f *queueTransport) ReadWithTimeout(buf []byte, d time.Duration) (int, error) {
+	if len(f.q) == 0 {
+		return 0, hid.ErrTimeout
+	}
+	n := copy(buf, f.q[0])
+	f.q = f.q[1:]
+	return n, nil
+}
+func (f *queueTransport) Close() error                            { return nil }
+func (f *queueTransport) GetReportDescriptor([]byte) (int, error) { return 0, nil }
+
+func TestJoystickReturnsNewestQueuedReport(t *testing.T) {
+	report := func(x int16) []byte {
+		r := make([]byte, 7)
+		r[0] = 1
+		binary.LittleEndian.PutUint16(r[1:3], uint16(x))
+		return r
+	}
+	q := &queueTransport{}
+	for _, x := range []int16{-32767, -32767, 100, 200, 300} {
+		q.q = append(q.q, report(x))
+	}
+	j := &joystickReader{dev: q, timeout: 10 * time.Millisecond}
+	o, err := j.read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Pedals[0].A != 300 {
+		t.Fatalf("joystick value = %d, want newest (300)", o.Pedals[0].A)
+	}
+}
+
+// flakyRaw answers read_raw except when told to fail; the joystick always works.
+type flakyRaw struct {
+	fakeTransport
+	fail bool
+}
+
+func (f *flakyRaw) ReadWithTimeout(buf []byte, d time.Duration) (int, error) {
+	if f.fail || d == 0 {
+		return 0, hid.ErrTimeout
+	}
+	return f.fakeTransport.ReadWithTimeout(buf, d)
+}
+
+func TestCalibrationCaptureDoesNotSwitchSourceOnError(t *testing.T) {
+	ctl := &flakyRaw{fakeTransport: fakeTransport{kind: "rawonly"}}
+	joy := &fakeTransport{kind: "joystick"}
+	h := &HIDDevice{
+		link:     &hidLink{dev: ctl, timeout: 10 * time.Millisecond, reportSize: ReportSize},
+		joystick: &joystickReader{dev: joy, timeout: 10 * time.Millisecond},
+	}
+	h.SetCalibrationCapture(true)
+	if h.live != liveRaw {
+		t.Fatalf("live = %d, want raw", h.live)
+	}
+	ctl.fail = true
+	if _, err := h.ReadOutput(); err == nil {
+		t.Fatal("expected the pinned raw read to fail, not fall back")
+	}
+	if h.live != liveRaw || h.info.LiveSource != "raw" {
+		t.Fatalf("source switched mid-capture: live=%d %q", h.live, h.info.LiveSource)
+	}
+	ctl.fail = false
+	o, err := h.ReadOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Pedals[0].A != -1234 {
+		t.Fatalf("sample = %+v, want raw values", o.Pedals)
 	}
 }

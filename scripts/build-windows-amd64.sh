@@ -7,6 +7,11 @@
 #   - Node 20+
 #   - mingw-w64 (macOS: brew install mingw-w64; Debian/Ubuntu: apt install mingw-w64)
 #
+# Environment:
+#   DEBUG_BUILD=1   Keep the Debug panel, raw commands, USB trace viewer,
+#                   diagnostic export and --debug log flag (adds the `debug`
+#                   build tag). Default 0: a release build without debug tools.
+#
 # Output: bin/pedalbox.exe
 set -euo pipefail
 
@@ -17,6 +22,16 @@ CXX_WIN="${CXX_WIN:-x86_64-w64-mingw32-g++}"
 GOAMD64="${GOAMD64:-v1}"
 APP_VERSION="${APP_VERSION:-}"
 FILE_VERSION="${FILE_VERSION:-}"
+DEBUG_BUILD="${DEBUG_BUILD:-0}"
+
+case "$DEBUG_BUILD" in
+0) BUILD_TAGS="production" ;;
+1) BUILD_TAGS="production,debug" ;;
+*)
+	echo "error: DEBUG_BUILD must be 0 or 1, got '$DEBUG_BUILD'" >&2
+	exit 1
+	;;
+esac
 
 need() {
 	command -v "$1" >/dev/null 2>&1 || {
@@ -64,7 +79,7 @@ wails3 generate syso \
 	-info "$INFO_JSON" \
 	-out "$SYSO"
 
-echo "==> cross-compiling Windows amd64"
+echo "==> cross-compiling Windows amd64 (tags=$BUILD_TAGS)"
 mkdir -p bin
 LDFLAGS="-w -s -H windowsgui"
 if [ -n "$APP_VERSION" ]; then
@@ -77,7 +92,7 @@ GOAMD64="$GOAMD64" \
 CC="$CC_WIN" \
 CXX="$CXX_WIN" \
 go build \
-	-tags production \
+	-tags "$BUILD_TAGS" \
 	-trimpath \
 	-buildvcs=false \
 	-ldflags="$LDFLAGS" \

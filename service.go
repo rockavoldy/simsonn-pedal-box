@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -25,20 +26,25 @@ type PedalService struct {
 	autoSim          bool
 	appVersion       string
 	simulatorAllowed bool
+	debugAllowed     bool
 	traceFile        string
 }
 
-func NewPedalService(version string, autoSim, simulatorAllowed bool, traceFile string) *PedalService {
+func NewPedalService(version string, autoSim, simulatorAllowed, debugAllowed bool, traceFile string) *PedalService {
 	return &PedalService{
 		appVersion:       version,
 		autoSim:          autoSim,
 		simulatorAllowed: simulatorAllowed,
+		debugAllowed:     debugAllowed,
 		traceFile:        traceFile,
 	}
 }
 
+// errDebugDisabled is returned by debug-only calls in release builds.
+var errDebugDisabled = errors.New("debug tools are not available in this build")
+
 func (s *PedalService) ServiceStartup(ctx context.Context, options application.ServiceOptions) error {
-	log.Printf("service startup (autoSim=%v simulatorAllowed=%v)", s.autoSim, s.simulatorAllowed)
+	log.Printf("service startup (autoSim=%v simulatorAllowed=%v debugAllowed=%v)", s.autoSim, s.simulatorAllowed, s.debugAllowed)
 	if s.autoSim {
 		_, _ = s.Connect(true, "", "")
 	}
@@ -337,6 +343,9 @@ func (s *PedalService) Save() (pedal.SaveResult, error) {
 }
 
 func (s *PedalService) SaveLegacy() (pedal.SaveResult, error) {
+	if !s.debugAllowed {
+		return pedal.SaveResult{}, errDebugDisabled
+	}
 	sess, err := s.require()
 	if err != nil {
 		return pedal.SaveResult{}, err
@@ -392,7 +401,7 @@ func (s *PedalService) BackupNow() (string, error) {
 
 func (s *PedalService) Trace(limit int) []pedal.TraceRecord {
 	sess := s.current()
-	if sess == nil {
+	if sess == nil || !s.debugAllowed {
 		return nil
 	}
 	return sess.TraceRecords(limit)
@@ -400,7 +409,7 @@ func (s *PedalService) Trace(limit int) []pedal.TraceRecord {
 
 func (s *PedalService) ConfigHex() string {
 	sess := s.current()
-	if sess == nil {
+	if sess == nil || !s.debugAllowed {
 		return ""
 	}
 	return pedal.AnnotatedHex(sess.ConfigRaw())
@@ -408,7 +417,7 @@ func (s *PedalService) ConfigHex() string {
 
 func (s *PedalService) ConfigRawHex() string {
 	sess := s.current()
-	if sess == nil {
+	if sess == nil || !s.debugAllowed {
 		return ""
 	}
 	return fmt.Sprintf("%X", sess.ConfigRaw())
@@ -419,6 +428,9 @@ func (s *PedalService) Interfaces() ([]pedal.InterfaceInfo, error) {
 }
 
 func (s *PedalService) ExportDiagnostics() (string, error) {
+	if !s.debugAllowed {
+		return "", errDebugDisabled
+	}
 	sess, err := s.require()
 	if err != nil {
 		return "", err
@@ -437,6 +449,9 @@ func (s *PedalService) ExportDiagnostics() (string, error) {
 }
 
 func (s *PedalService) RawCommand(report int, payloadHex string, timeoutMS int) (string, error) {
+	if !s.debugAllowed {
+		return "", errDebugDisabled
+	}
 	sess, err := s.require()
 	if err != nil {
 		return "", err
@@ -461,6 +476,9 @@ func (s *PedalService) RawCommand(report int, payloadHex string, timeoutMS int) 
 }
 
 func (s *PedalService) SimulatorEnabled() bool { return s.simulatorAllowed }
+
+// DebugEnabled reports whether the Debug panel and its calls are available.
+func (s *PedalService) DebugEnabled() bool { return s.debugAllowed }
 
 func (s *PedalService) SimSetPedal(pedalIndex int, value float64) error {
 	if !s.simulatorAllowed {

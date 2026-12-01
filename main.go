@@ -12,7 +12,10 @@ var version = "0.1.9"
 
 func main() {
 	sim := flag.Bool("sim", false, "start in simulator mode")
-	debug := flag.Bool("debug", false, "write a debug log and USB trace to the per-user PedalBox logs folder")
+	debug := new(bool)
+	if debugEnabled {
+		debug = flag.Bool("debug", false, "write a debug log and USB trace to the per-user PedalBox logs folder")
+	}
 	flag.Parse()
 
 	var dbg *debugSession
@@ -32,7 +35,7 @@ func main() {
 		traceFile = dbg.tracePath
 	}
 	log.Printf("starting SIMSONN Pedal Box %s (os=%s)", version, runtime.GOOS)
-	svc := NewPedalService(version, *sim && simulatorEnabled, simulatorEnabled, traceFile)
+	svc := NewPedalService(version, *sim && simulatorEnabled, simulatorEnabled, debugEnabled, traceFile)
 	app := application.New(application.Options{
 		Name:        "SIMSONN Pedal Box",
 		Description: "Calibration, deadzone and response-curve editor for the SIMSONN Plus X",

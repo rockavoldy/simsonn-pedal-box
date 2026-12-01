@@ -33,7 +33,21 @@ tasks:
       - ./scripts/build-windows-amd64.sh
 
   package:windows:cross:
-    summary: Builds the Windows amd64 NSIS installer from macOS/Linux
+    summary: Builds the Windows amd64 NSIS installer from macOS/Linux (release, no debug tools)
+    cmds:
+      - ./scripts/build-windows-installer.sh
+
+  build:windows:cross:debug:
+    summary: Cross-compiles Windows amd64 with the Debug panel and --debug flag kept
+    env:
+      DEBUG_BUILD: "1"
+    cmds:
+      - ./scripts/build-windows-amd64.sh
+
+  package:windows:cross:debug:
+    summary: Builds a troubleshooting Windows installer with the debug tools kept
+    env:
+      DEBUG_BUILD: "1"
     cmds:
       - ./scripts/build-windows-installer.sh
 

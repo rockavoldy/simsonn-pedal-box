@@ -74,7 +74,25 @@ jobs:
         env:
           APP_VERSION: ${{ steps.version.outputs.app }}
           FILE_VERSION: ${{ steps.version.outputs.file }}
+          # Release builds ship without the Debug panel, raw commands, USB
+          # trace viewer, diagnostic export and --debug log flag.
+          DEBUG_BUILD: "0"
         run: ./scripts/build-windows-installer.sh
+
+      - name: Verify release build has no debug tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAGS="$(go version -m bin/pedalbox.exe | awk '$1 == "build" && $2 ~ /^-tags=/ { sub(/^-tags=/, "", $2); print $2 }')"
+          echo "build tags: ${TAGS:-<none>}"
+          if [[ ",$TAGS," != *",production,"* ]]; then
+            echo "::error::release binary was not built with the production tag"
+            exit 1
+          fi
+          if [[ ",$TAGS," == *",debug,"* ]]; then
+            echo "::error::release binary was built with the debug tag"
+            exit 1
+          fi
 
       - name: Prepare release asset
         id: asset

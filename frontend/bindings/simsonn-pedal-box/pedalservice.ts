@@ -61,6 +61,13 @@ export function DataDirs(): $CancellablePromise<{ [_ in string]?: string } | nul
     return $Call.ByID(1997735693);
 }
 
+/**
+ * DebugEnabled reports whether the Debug panel and its calls are available.
+ */
+export function DebugEnabled(): $CancellablePromise<boolean> {
+    return $Call.ByID(3893695137);
+}
+
 export function Disconnect(): $CancellablePromise<void> {
     return $Call.ByID(1975260067);
 }

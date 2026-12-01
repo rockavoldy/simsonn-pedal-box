@@ -52,6 +52,7 @@ type Session struct {
 	working         *Config
 	recorder        *CalibrationRecorder
 	calib           bool
+	calibSource     string
 	sources         [PedalCount]ValueSource
 	last            Output
 	lastAt          time.Time
@@ -220,7 +221,10 @@ func (s *Session) StartPolling() {
 					s.last = o
 					s.lastAt = now
 					s.lastErr = ""
-					if s.calib && s.recorder != nil {
+					// Only record samples from the source the capture started
+					// on; raw counts and normalized joystick values must
+					// never share one min/max.
+					if s.calib && s.recorder != nil && (s.calibSource == "" || info.LiveSource == s.calibSource) {
 						s.recorder.Add(o, now)
 					}
 				}
@@ -475,6 +479,8 @@ func (s *Session) StartCalibration() error {
 		_, _ = s.dev.SendPF(Pedal(p), s.working.RawPFForAxis(Pedal(p).RawAxis()))
 		_, _ = s.dev.SendPF(Pedal(p), s.working.RawPF(Pedal(p)))
 	}
+	s.calibSource = s.dev.Info().LiveSource
+	s.info.LiveSource = s.calibSource
 	s.recorder.Reset(time.Now())
 	return nil
 }
@@ -494,6 +500,7 @@ func (s *Session) CancelCalibration() {
 	defer s.mu.Unlock()
 	s.calib = false
 	s.recorder = nil
+	s.calibSource = ""
 	s.dev.SetCalibrationCapture(false)
 	s.restoreLiveLocked()
 }
@@ -532,15 +539,19 @@ func (s *Session) FinishCalibration() ([PedalCount]CalibrationResult, error) {
 		}
 	}
 	results := s.recorder.Results(sources)
-	if s.info.LiveSource != "joystick" {
+	if s.calibSource != "joystick" {
 		// A wide raw/vendor capture can be legitimate: those sources are
 		// pre-calibration sensor counts. The clipped-range warning only makes
-		// sense for the normalized joystick output.
+		// sense for the normalized joystick output. Other warnings (such as an
+		// ambiguous rest position) still apply.
 		for p := range results {
-			results[p].Suspect = false
-			results[p].Warning = ""
+			if results[p].Suspect {
+				results[p].Suspect = false
+				results[p].Warning = ""
+			}
 		}
 	}
+	s.calibSource = ""
 	for p := 0; p < PedalCount; p++ {
 		if s.sources[p] == SourceAuto {
 			s.sources[p] = results[p].Source
@@ -597,9 +608,12 @@ func (s *Session) ApplyCalibration(results [PedalCount]CalibrationResult, bothSl
 			return applied, err
 		}
 		// Preserve the travel direction: an inverted sensor keeps the lower
-		// count as "pressed" via the axis Inverted flag.
-		if err := s.working.SetInverted(Pedal(p), r.Inverted, bothSlots); err != nil {
-			return applied, err
+		// count as "pressed" via the axis Inverted flag. When the capture
+		// could not tell the direction, keep whatever the config has.
+		if !r.DirectionUnknown {
+			if err := s.working.SetInverted(Pedal(p), r.Inverted, bothSlots); err != nil {
+				return applied, err
+			}
 		}
 		// Put the new calibration on the device immediately. Waiting for Save
 		// leaves the old range live, so the UI shows the previous (possibly

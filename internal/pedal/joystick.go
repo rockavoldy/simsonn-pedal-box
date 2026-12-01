@@ -8,6 +8,10 @@ import (
 	hid "github.com/sstallion/go-hid"
 )
 
+// joystickDrainMax bounds how many queued reports one read discards. It is
+// larger than any OS input queue, so a full queue is always emptied.
+const joystickDrainMax = 128
+
 // joystickReader reads the standard generic-desktop joystick interface (MI_00).
 // The Plus X exposes the live pedal axes there even when the vendor
 // read_output command is silent or static.
@@ -80,6 +84,21 @@ func (j *joystickReader) read() (Output, error) {
 		}
 		data := append([]byte(nil), buf[:n]...)
 		if o, ok := parseJoystickReport(data); ok {
+			// The OS queues input reports (hidapi asks Windows for 64, macOS
+			// keeps 30) and MI_00 streams one every ~2 ms, so the report just
+			// read is up to ~130 ms old. Drain what is already queued and keep
+			// the newest one; otherwise calibration samples taken right after
+			// the full-range reset still carry the previous calibration.
+			for i := 0; i < joystickDrainMax; i++ {
+				m, derr := j.dev.ReadWithTimeout(buf, 0)
+				if derr != nil || m <= 0 {
+					break
+				}
+				if newer, ok := parseJoystickReport(buf[:m]); ok {
+					o = newer
+					data = append(data[:0], buf[:m]...)
+				}
+			}
 			j.seq++
 			o.Seq = j.seq
 			o.At = time.Now()

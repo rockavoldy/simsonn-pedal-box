@@ -80,12 +80,20 @@ wails3 task dev
 ```
 
 The simulator is **development-only**. `wails3 build` compiles with the
-`production` tag, which hides the simulator switch and Debug panel and rejects
-simulator connections. It remains available in development builds.
+`production` tag, which hides the simulator switch and rejects simulator
+connections. It remains available in development builds.
+
+Release builds (the `production` tag, including the GitHub release installer)
+also ship **without debug tools**: no Debug panel, raw command console, USB
+trace viewer, diagnostic ZIP export or `--debug` flag. For a troubleshooting
+build, add the `debug` tag (`-tags production,debug`), or use
+`DEBUG_BUILD=1 ./scripts/build-windows-installer.sh` /
+`wails3 task package:windows:cross:debug`.
 
 ## Debug logging
 
-The GUI is quiet by default: it does not create a log file. Pass `--debug` to
+`--debug` exists only in development builds and `debug`-tagged builds; release
+installers do not accept it. The GUI is quiet by default: it does not create a log file. Pass `--debug` to
 write a per-run folder with:
 
 - `debug.log` — app lifecycle, connection details, calibration/save results and errors.

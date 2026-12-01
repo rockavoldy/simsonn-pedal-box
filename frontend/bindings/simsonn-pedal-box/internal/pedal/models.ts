@@ -70,6 +70,13 @@ export interface CalibrationResult {
      * "fully pressed" instead of "released".
      */
     "inverted": boolean;
+
+    /**
+     * DirectionUnknown is set when the resting position was not clearly at
+     * either end of the captured range (for example a pedal already pressed
+     * when the capture started). The axis Inverted flag is then left as is.
+     */
+    "directionUnknown"?: boolean;
 }
 
 /**

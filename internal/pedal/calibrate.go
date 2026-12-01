@@ -7,7 +7,11 @@ import (
 )
 
 const (
-	CalibrationSettle  = 100 * time.Millisecond
+	// CalibrationSettle is how long samples are ignored after Start. It must
+	// exceed the OS input-report queue latency (~130 ms for the joystick on
+	// Windows) plus the time the firmware takes to apply the full-range *_pf
+	// reset, or the first samples still carry the previous calibration.
+	CalibrationSettle  = 300 * time.Millisecond
 	CalibrationMinSpan = 200
 	// CalibrationFullSpan is the span at which a capture is almost certainly
 	// reading a clipped/normalized value instead of real sensor travel. A
@@ -27,18 +31,24 @@ type fieldStats struct {
 }
 
 func (f *fieldStats) push(v int16) {
-	// The first sample after the settle window is the resting position: the
-	// calibration flow asks the user to release every pedal before pressing,
-	// so the value observed before any movement is the "unpressed" end of the
-	// range. It is used to detect an inverted sensor (a pedal whose count
-	// decreases as it is pressed).
-	if !f.restSet {
-		f.rest = v
-		f.restSet = true
-	}
 	f.buf[f.n%3] = v
 	f.n++
-	med := median3(f.buf, f.n)
+	// Only full 3-sample medians are used. Feeding the first one or two raw
+	// samples straight into min/max let a single stale or spiky sample set
+	// the calibration end point.
+	if f.n < 3 {
+		return
+	}
+	med := median3(f.buf, 3)
+	// The first filtered sample after the settle window is the resting
+	// position: the calibration flow asks the user to release every pedal
+	// before pressing, so the value observed before any movement is the
+	// "unpressed" end of the range. It is used to detect an inverted sensor
+	// (a pedal whose count decreases as it is pressed).
+	if !f.restSet {
+		f.rest = med
+		f.restSet = true
+	}
 	if !f.seen {
 		f.min, f.max = int32(med), int32(med)
 		f.seen = true
@@ -94,6 +104,10 @@ type CalibrationResult struct {
 	// device needs its per-axis Inverted flag set so the lower count maps to
 	// "fully pressed" instead of "released".
 	Inverted bool `json:"inverted"`
+	// DirectionUnknown is set when the resting position was not clearly at
+	// either end of the captured range (for example a pedal already pressed
+	// when the capture started). The axis Inverted flag is then left as is.
+	DirectionUnknown bool `json:"directionUnknown,omitempty"`
 }
 
 // CalibrationRecorder samples both live fields for all pedals.
@@ -178,9 +192,19 @@ func (r *CalibrationRecorder) resultLocked(p Pedal, source ValueSource) Calibrat
 	// A sensor is inverted when the resting position sits in the upper half of
 	// the captured range. Only trust the detection once there is enough span to
 	// distinguish rest from the midpoint of the noise.
+	// A mid-travel rest is ambiguous, so it must not flip the flag: the rest
+	// has to sit in the outer quarter of the range at one end.
 	if f.restSet && res.Span >= CalibrationMinSpan {
-		mid := int32(f.min) + (int32(f.max)-int32(f.min))/2
-		res.Inverted = int32(f.rest) > mid
+		quarter := (f.max - f.min) / 4
+		switch rest := int32(f.rest); {
+		case rest <= f.min+quarter:
+			res.Inverted = false
+		case rest >= f.max-quarter:
+			res.Inverted = true
+		default:
+			res.DirectionUnknown = true
+			res.Warning = "the pedal was not at rest when the capture started; travel direction (invert) left unchanged. Release all pedals before Start and re-run to detect it."
+		}
 	}
 	if res.Span >= CalibrationFullSpan {
 		// A capture this wide means the live value was pinned at both int16

@@ -48,7 +48,11 @@ type HIDDevice struct {
 	vendorStatic int
 	live         liveKind
 	calibCapture bool
+	// vendorRetryAt suppresses the slow read_output probe after it failed.
+	vendorRetryAt time.Time
 }
+
+const vendorRetryBackoff = 30 * time.Second
 
 func listHIDInterfaces() ([]InterfaceInfo, error) {
 	if err := hid.Init(); err != nil {
@@ -699,6 +703,24 @@ func (h *HIDDevice) ReadOutput() (Output, error) {
 	h.liveMu.Lock()
 	defer h.liveMu.Unlock()
 
+	// While a calibration capture runs, never change source. A single failed
+	// read used to drop into the probe below and switch raw -> joystick, so
+	// one capture mixed raw sensor counts with normalized joystick values and
+	// produced a garbage min/max. Report the error and retry the same source
+	// on the next tick instead.
+	if h.calibCapture && h.live != liveUnknown {
+		switch h.live {
+		case liveJoystick:
+			if h.joystick != nil {
+				return h.joystick.read()
+			}
+		case liveRaw:
+			return h.link.readRawValues()
+		case liveVendor:
+			return h.link.readOutput()
+		}
+	}
+
 	// Reuse the source that worked last time.
 	switch h.live {
 	case liveJoystick:
@@ -725,12 +747,18 @@ func (h *HIDDevice) ReadOutput() (Output, error) {
 	// Probe in order: vendor read_output, raw read_raw, then the normalized
 	// MI_00 joystick. The Plus X answers read_output with only "OK" (no OUT),
 	// but read_raw returns "OK" plus three int16 raw values.
+	// The Plus X never answers read_output with OUT, and the v3/v2/v1/v0
+	// probe costs ~1.2 s of timeouts. Skip it for a while after it fails so
+	// every source re-probe does not stall live polling (and calibration).
 	var lastErr error
-	if o, err := h.readVendorLocked(); err == nil {
-		h.live = liveVendor
-		return o, nil
-	} else {
-		lastErr = err
+	if time.Now().After(h.vendorRetryAt) {
+		if o, err := h.readVendorLocked(); err == nil {
+			h.live = liveVendor
+			return o, nil
+		} else {
+			lastErr = err
+			h.vendorRetryAt = time.Now().Add(vendorRetryBackoff)
+		}
 	}
 	if o, err := h.link.readRawValues(); err == nil {
 		h.live = liveRaw
@@ -784,6 +812,11 @@ func (h *HIDDevice) readVendorLocked() (Output, error) {
 func (l *hidLink) readRawValues() (Output, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// "06 'O' 'K'" is also the *_pf ACK (confirmed in the 2026-11-15 trace)
+	// and, per the protocol notes, the Plus X reply to read_output. Discard
+	// anything already queued so a late reply to an earlier command is not
+	// taken as this read_raw's values.
+	l.drainLocked()
 	frame := CommandFrame("read_raw", nil)
 	if err := l.writeFrame(frame[:], "read_raw", nil); err != nil {
 		return Output{}, err
@@ -809,6 +842,19 @@ func (l *hidLink) readRawValues() (Output, error) {
 		return Output{}, fmt.Errorf("read_raw: empty OK reply")
 	}
 	return o, nil
+}
+
+// drainLocked discards input reports that are already queued. It is bounded so
+// a device that streams continuously cannot keep it spinning.
+func (l *hidLink) drainLocked() {
+	buf := make([]byte, 64)
+	for i := 0; i < 64; i++ {
+		n, err := l.dev.ReadWithTimeout(buf, 0)
+		if err != nil || n <= 0 {
+			return
+		}
+		l.trace.Add("rx", append([]byte(nil), buf[:n]...), commandName(buf[:n]), nil, "stale")
+	}
 }
 
 func sameLiveValues(a, b Output) bool {

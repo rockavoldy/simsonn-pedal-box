@@ -18,15 +18,12 @@
 
         <nav class="nav" aria-label="Sections">
             <button class="nav-item is-active" data-tab="dashboard">
-                <span class="nav-icon">◉</span><span>Dashboard</span>
+                <span class="nav-icon">◉</span><span>Pedals</span>
             </button>
             <button class="nav-item" data-tab="calibrate">
                 <span class="nav-icon">⌁</span><span>Calibrate</span>
             </button>
-            <button class="nav-item" data-tab="curve">
-                <span class="nav-icon">⌇</span><span>Curve</span>
-            </button>
-            <button class="nav-item" data-tab="debug">
+            <button id="nav-debug" class="nav-item hidden" data-tab="debug">
                 <span class="nav-icon">⌘</span><span>Debug</span>
             </button>
         </nav>
@@ -44,8 +41,8 @@
     <div class="shell">
         <header class="topbar">
             <div class="page-heading">
-                <h1 id="page-title">Dashboard</h1>
-                <p id="page-subtitle">Live pedal values, connection state and pending writes.</p>
+                <h1 id="page-title">Pedals</h1>
+                <p id="page-subtitle">Live input, response curve and deadzone.</p>
             </div>
             <div class="topbar-actions">
                 <label class="switch" title="Use the built-in simulator">
@@ -55,36 +52,104 @@
                 </label>
                 <button id="connect-btn" class="btn primary">Connect</button>
                 <button id="disconnect-btn" class="btn ghost hidden">Disconnect</button>
+                <div id="pending" class="pending hidden">
+                    <span id="pending-label" class="pending-label">Unsaved changes</span>
+                    <button id="revert-btn" class="btn ghost">Revert</button>
+                </div>
                 <button id="save-btn" class="btn accent" disabled>Save to pedal</button>
             </div>
         </header>
 
         <main class="content">
             <section id="view-dashboard" class="view is-active">
-                <div id="pedal-cards" class="pedal-grid"></div>
+                <div id="pedal-cards" class="pedal-grid" role="tablist" aria-label="Pedal to edit"></div>
 
-                <div class="two-col">
-                    <section class="card">
+                <div class="editor">
+                    <section class="card curve-card" id="curve-card">
                         <div class="card-head">
-                            <h2>Connection</h2>
-                            <span id="dash-fw" class="pill">—</span>
+                            <h2><span class="pedal-dot"></span><span id="curve-title">Throttle</span> response</h2>
+                            <div class="curve-legend">
+                                <span><i class="legend-line pedal"></i>Curve</span>
+                                <span><i class="legend-line amber"></i>With deadzone</span>
+                                <span><i class="legend-dot live"></i>Live</span>
+                            </div>
                         </div>
-                        <dl id="connection-details" class="kv">
-                            <div><dt>Device</dt><dd>—</dd></div>
-                        </dl>
+                        <div class="curve-wrap">
+                            <svg id="curve-svg" viewBox="0 0 520 420" role="img" aria-label="11 point response curve">
+                                <defs>
+                                    <linearGradient id="curveGradient" x1="0" y1="0" x2="0" y2="1">
+                                        <stop offset="0%" class="grad-top"/>
+                                        <stop offset="100%" class="grad-bottom"/>
+                                    </linearGradient>
+                                </defs>
+                                <rect id="curve-dead-left" class="curve-deadzone" x="0" y="0" width="0" height="0"/>
+                                <rect id="curve-dead-right" class="curve-deadzone" x="0" y="0" width="0" height="0"/>
+                                <g id="curve-grid"></g>
+                                <line id="curve-identity" class="identity-line" x1="40" y1="380" x2="480" y2="40"></line>
+                                <path id="curve-area" class="curve-area"></path>
+                                <polyline id="curve-line" class="curve-line"></polyline>
+                                <polyline id="curve-response" class="curve-response"></polyline>
+                                <line id="live-x" class="live-guide" x1="0" y1="40" x2="0" y2="380"></line>
+                                <line id="live-y" class="live-guide" x1="40" y1="0" x2="480" y2="0"></line>
+                                <g id="curve-points"></g>
+                                <circle id="live-dot" class="live-dot" cx="40" cy="380" r="7"></circle>
+                                <g id="curve-tip" class="curve-tip hidden">
+                                    <rect x="0" y="0" width="64" height="22" rx="5"></rect>
+                                    <text x="32" y="15" text-anchor="middle"></text>
+                                </g>
+                                <text class="axis-title" x="260" y="417" text-anchor="middle">pedal travel %</text>
+                            </svg>
+                        </div>
+
+                        <div class="window-under">
+                            <div class="dual-range" id="dual-range">
+                                <div class="dual-rail"></div>
+                                <div class="dual-fill" id="dual-fill"></div>
+                                <div class="dual-handle" id="dual-left" role="slider" tabindex="0"
+                                     aria-label="deadzone start" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+                                <div class="dual-handle" id="dual-right" role="slider" tabindex="0"
+                                     aria-label="deadzone end" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"></div>
+                                <span class="dual-value" id="dual-left-val">0</span>
+                                <span class="dual-value" id="dual-right-val">100</span>
+                            </div>
+                        </div>
+                        <p class="hint">Drag the points to shape the curve. Drag the handles under the chart to set the deadzone.</p>
                     </section>
 
-                    <section class="card">
-                        <div class="card-head">
-                            <h2>Pending changes</h2>
-                            <button id="revert-btn" class="btn tiny ghost" disabled>Revert</button>
+                    <aside class="card side-card">
+                        <div class="side-section">
+                            <h3>Shape</h3>
+                            <div class="preset-grid" id="curve-presets">
+                                <button class="preset" data-preset="linear"><svg viewBox="0 0 24 24"><path d="M3 21 L21 3"/></svg>Linear</button>
+                                <button class="preset" data-preset="progressive"><svg viewBox="0 0 24 24"><path d="M3 21 Q15 21 21 3"/></svg>Progressive</button>
+                                <button class="preset" data-preset="aggressive"><svg viewBox="0 0 24 24"><path d="M3 21 Q3 9 21 3"/></svg>Aggressive</button>
+                                <button class="preset" data-preset="s-curve"><svg viewBox="0 0 24 24"><path d="M3 21 C14 21 10 3 21 3"/></svg>S-curve</button>
+                            </div>
+                            <button id="curve-invert" class="btn ghost small-full">Flip curve shape</button>
                         </div>
-                        <div id="pending-summary" class="pending-summary">No pending changes.</div>
-                        <div class="card-actions">
-                            <button id="backup-btn" class="btn tiny ghost">Backup config</button>
-                            <button id="dump-btn" class="btn tiny ghost">Export diagnostics</button>
+
+                        <div class="side-section">
+                            <h3>Deadzone</h3>
+                            <div class="window-inputs">
+                                <label><span>Starts after</span><input id="window-start-input" class="input" type="number" min="0" max="99" step="1"/><i>%</i></label>
+                                <label><span>Full at</span><input id="window-end-input" class="input" type="number" min="1" max="100" step="1"/><i>%</i></label>
+                            </div>
                         </div>
-                    </section>
+
+                        <div class="side-section">
+                            <h3>Direction</h3>
+                            <label class="check"><input id="axis-invert" type="checkbox"/> Reverse pedal direction</label>
+                            <p class="hint">Takes effect on the device after Save and a reconnect.</p>
+                        </div>
+
+                        <details class="advanced">
+                            <summary>Advanced</summary>
+                            <label class="check"><input id="curve-live" type="checkbox" checked/> Apply to the device while editing</label>
+                            <label class="check"><input id="curve-both" type="checkbox"/> Also write raw axis slots</label>
+                            <div class="raw-line" id="curve-raw">—</div>
+                            <button id="curve-export" class="btn tiny ghost">Copy points as JSON</button>
+                        </details>
+                    </aside>
                 </div>
             </section>
 
@@ -95,146 +160,28 @@
                             <h2>Calibration</h2>
                             <span id="cal-state-pill" class="pill">Idle</span>
                         </div>
-                        <div class="stepper">
-                            <div class="step is-active" data-step="1"><span>1</span>Release all pedals</div>
-                            <div class="step" data-step="2"><span>2</span>Start capture</div>
-                            <div class="step" data-step="3"><span>3</span>Press each pedal fully</div>
-                            <div class="step" data-step="4"><span>4</span>Finish and apply</div>
-                        </div>
-                        <p id="cal-status" class="muted">
-                            The first 100 ms after starting are ignored. Press every pedal smoothly to a
-                            comfortable maximum, then click Finish.
-                        </p>
+                        <ol class="steps" id="cal-steps">
+                            <li data-step="0">Release every pedal and press <b>Start</b>.</li>
+                            <li data-step="1">Press each pedal fully and smoothly, then press <b>Finish</b>.</li>
+                            <li data-step="2">Check the result and press <b>Apply and save</b>.</li>
+                        </ol>
+                        <p id="cal-status" class="cal-status"></p>
                         <div class="calib-actions">
-                            <button id="cal-start-btn" class="btn primary">Start calibration</button>
-                            <button id="cal-finish-btn" class="btn accent" disabled>Finish capture</button>
-                            <button id="cal-cancel-btn" class="btn ghost" disabled>Cancel</button>
+                            <button id="cal-start-btn" class="btn primary">Start</button>
+                            <button id="cal-finish-btn" class="btn primary hidden">Finish</button>
+                            <button id="cal-apply-btn" class="btn primary hidden">Apply and save</button>
+                            <button id="cal-cancel-btn" class="btn ghost hidden">Cancel</button>
                         </div>
-                        <div class="note">
-                            Calibration is captured in Go at 100 Hz, independent of the UI frame rate.
-                            Pedals that did not move are never overwritten.
-                        </div>
-                        <div class="note">
-                            Min / centre / max are raw sensor counts, not output percentages. A span much
-                            smaller than 32767 is normal: the device maps the captured span to the full
-                            output range.
-                        </div>
+                        <div id="cal-results" class="results hidden"></div>
                     </section>
 
                     <section class="card">
                         <div class="card-head">
-                            <h2>Capture sources</h2>
+                            <h2>Sensor source</h2>
                             <span class="pill">A = angle · B = pressure</span>
                         </div>
                         <div id="cal-sources" class="source-list"></div>
-                        <div class="note">
-                            The Plus X reports two 16-bit values per pedal. Use the field that moves
-                            across the full range. Auto-detect picks the larger observed span at Finish.
-                        </div>
-                    </section>
-                </div>
-
-                <section class="card">
-                    <div class="card-head">
-                        <h2>Captured result</h2>
-                        <span class="pill">min / centre / max</span>
-                    </div>
-                    <div id="cal-results" class="results">Start a capture to see results.</div>
-                    <div class="card-actions right">
-                        <span class="muted" style="font-size:11px">Calibration writes both paired slots (raw 0/1/2 + output 3/4/5), like the stock app.</span>
-                        <button id="cal-apply-btn" class="btn accent" disabled>Apply calibration + save</button>
-                    </div>
-                </section>
-            </section>
-
-            <section id="view-curve" class="view">
-                <div class="two-col wide-right">
-                    <section class="card curve-card">
-                        <div class="card-head">
-                            <h2>Response curve</h2>
-                            <div class="segmented" id="curve-tabs">
-                                <button data-pedal="0" class="is-active">Throttle</button>
-                                <button data-pedal="1">Brake</button>
-                                <button data-pedal="2">Clutch</button>
-                            </div>
-                        </div>
-                        <div class="curve-wrap">
-                            <svg id="curve-svg" viewBox="0 0 520 420" role="img" aria-label="11 point response curve">
-                                <rect id="curve-dead-left" class="curve-deadzone" x="0" y="0" width="0" height="0"/>
-                                <rect id="curve-dead-right" class="curve-deadzone" x="0" y="0" width="0" height="0"/>
-                                <g id="curve-grid"></g>
-                                <line id="curve-identity" class="identity-line" x1="0" y1="0" x2="0" y2="0"></line>
-                                <path id="curve-area" class="curve-area"></path>
-                                <polyline id="curve-line" class="curve-line"></polyline>
-                                <polyline id="curve-response" class="curve-response"></polyline>
-                                <g id="curve-points"></g>
-                            </svg>
-                        </div>
-
-                        <div class="window-under">
-                            <div class="window-under-head">
-                                <span class="window-under-title">Response window</span>
-                                <span id="window-readout" class="pill">0% → 100%</span>
-                                <span class="pill" id="window-stored">device: —</span>
-                            </div>
-                            <div class="dual-range" id="dual-range">
-                                <div class="dual-rail"></div>
-                                <div class="dual-fill" id="dual-fill"></div>
-                                <div class="dual-handle" id="dual-left" role="slider" tabindex="0"
-                                     aria-label="response start" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
-                                <div class="dual-handle" id="dual-right" role="slider" tabindex="0"
-                                     aria-label="response end" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"></div>
-                                <span class="dual-value" id="dual-left-val">0</span>
-                                <span class="dual-value" id="dual-right-val">100</span>
-                            </div>
-                            <div class="dual-labels">
-                                <span>Start <b id="window-start">0</b>% raw</span>
-                                <span>End <b id="window-end">100</b>% raw</span>
-                            </div>
-                            <div class="window-inputs">
-                                <label>Start % <input id="window-start-input" class="input" type="number" min="0" max="99" step="1"/></label>
-                                <label>End % <input id="window-end-input" class="input" type="number" min="1" max="100" step="1"/></label>
-                            </div>
-                        </div>
-
-                        <div class="curve-legend">
-                            <span><i class="legend-dot accent"></i>Curve points</span>
-                            <span><i class="legend-dot amber"></i>Response after window</span>
-                            <span><i class="legend-dot muted"></i>Identity</span>
-                            <span class="muted">Drag a point vertically. X positions are fixed at 10% steps.</span>
-                        </div>
-                        <div class="note curve-note">
-                            Start 10 / end 90: raw 0–10% is dead, raw 10% maps to 0%, raw 90% maps to
-                            100%, and raw 90–100% is clamped at 100%. The window is written into the
-                            axis calibration, so it applies immediately; Save persists it.
-                        </div>
-                    </section>
-
-                    <section class="card">
-                        <div class="card-head">
-                            <h2>Curve tools</h2>
-                            <span class="pill">signed bytes</span>
-                        </div>
-                        <div class="curve-values" id="curve-values"></div>
-                        <div class="raw-line" id="curve-raw">—</div>
-                        <div class="card-actions column">
-                            <button id="curve-reset" class="btn ghost">Reset to linear</button>
-                            <button id="curve-invert" class="btn ghost">Invert curve</button>
-                            <button id="curve-export" class="btn ghost">Copy points as JSON</button>
-                            <label class="check"><input id="axis-invert" type="checkbox"/> Invert axis direction (pressed decreases)</label>
-                            <label class="check"><input id="curve-both" type="checkbox"/> Also write raw axis slots (curve + window)</label>
-                            <label class="check"><input id="curve-live" type="checkbox" checked/> Apply live while editing</label>
-                        </div>
-                        <div class="note">
-                            <strong>Invert axis</strong> flips the sensor direction (the device's Inverted
-                            flag), not the curve shape. It is stored in the config, so it takes effect on
-                            the device after <strong>Save → reconnect</strong>; the on-screen readout updates
-                            immediately.
-                        </div>
-                        <div class="note">
-                            Stored as signed bytes: <code>2 × percent − 100</code>. The device is assumed
-                            to interpolate linearly between the 11 points.
-                        </div>
+                        <p class="hint">Pick the value that moves across the full travel. Auto-detect picks the larger span when you press Finish.</p>
                     </section>
                 </div>
             </section>
